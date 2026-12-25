@@ -241,11 +241,195 @@ class MainActivity : AppCompatActivity() {
                 ImageLabelerOptions.Builder().setConfidenceThreshold(0.65f).build()
             )
 
-            val seenHashes = mutableListOf<Long>()
-            val reportStats = mutableMapOf<String, Int>()
-            var duplicatesCount = 0
+                            val subPath = withContext(Dispatchers.Default) {
+                    val bitmap = decodeSampledBitmap(meta.file, 512, 512) ?: return@withContext "${meta.year}/Разное"
 
-            for ((index, meta) in metas.withIndex()) {
-                tvStatus.text = "Разбираю ${index + 1} из ${metas.size}: ${meta.file.name}"
+                    val hash = calculateDHash(bitmap)
+                    val isDuplicate = seenHashes.any { hammingDistance(it, hash) <= 5 }
+                    if (isDuplicate) {
+                        return@withContext "Дубликаты"
+                    }
+                    seenHashes.add(hash)
 
-                val subPath = withContext(Dispatchers.Default) {
+                    val lowerName = meta.file.name.lowercase()
+                    if (lowerName.contains("screenshot") || lowerName.contains("screen")) {
+                        return@withContext "${meta.year}/Скриншоты"
+                    }
+
+                    if (homeLat != null && homeLon != null && meta.lat != null && meta.lon != null) {
+                        val results = FloatArray(1)
+                        Location.distanceBetween(homeLat, homeLon, meta.lat, meta.lon, results)
+                        if (results.first() > 40_000f) {
+                            val city = resolveCityName(geocoder, meta.lat, meta.lon, cityCache)
+                            val tripFolder = if (city.isNotEmpty()) {
+                                "Поездка_${city}_${meta.yearMonth}"
+                            } else {
+                                "Поездка_${meta.yearMonth}"
+                            }
+                            return@withContext "${meta.year}/$tripFolder"
+                        }
+                    }
+
+                    val inputImage = InputImage.fromBitmap(bitmap, 0)
+
+                    val textLength = recognizeTextLength(textRecognizer, inputImage)
+                    if (textLength > 50) {
+                        return@withContext "${meta.year}/Документы_и_Чеки"
+                    }
+
+                    val hasFaces = detectFaces(faceDetector, inputImage)
+                    if (hasFaces) return@withContext "${meta.year}/Люди"
+
+                    val labels = labelImage(imageLabeler, inputImage)
+                    when {
+                        labels.any { it in listOf("Car", "Vehicle", "Motorcycle", "Truck", "Bus") } -> "${meta.year}/Машины"
+                        labels.any { it in listOf("Plant", "Tree", "Flower", "Forest", "Mountain", "Sky", "Water", "Lake", "River", "Beach", "Nature") } -> "${meta.year}/Природа"
+                        else -> "${meta.year}/Повседневные_${meta.yearMonth}"
+                    }
+                }
+
+                withContext(Dispatchers.IO) {
+                    val destDir = File(targetFolder, subPath)
+                    if (!destDir.exists()) destDir.mkdirs()
+
+                    var destFile = File(destDir, meta.file.name)
+                    if (destFile.exists()) {
+                        destFile = File(destDir, "${System.currentTimeMillis()}_${meta.file.name}")
+                    }
+
+                    if (meta.file.renameTo(destFile)) {
+                        if (subPath == "Дубликаты") {
+                            duplicatesCount++
+                        } else {
+                            reportStats[subPath] = (reportStats[subPath] ?: 0) + 1
+                        }
+                    }
+                }
+
+                progressBar.progress = index + 1
+            }
+
+            val summary = StringBuilder("Готово! Отчёт по сортировке:\n\n")
+            summary.append("• Дубликаты (отдельно): $duplicatesCount шт.\n")
+            reportStats.toSortedMap().forEach { (folder, count) ->
+                summary.append("• $folder: $count шт.\n")
+            }
+
+            tvStatus.text = summary.toString()
+            btnStart.isEnabled = true
+            btnUndo.isEnabled = true
+        }
+    }
+
+    private fun extractPhotoMeta(file: File): PhotoMeta {
+        var timestamp = file.lastModified()
+        var lat: Double? = null
+        var lon: Double? = null
+
+        try {
+            val exif = ExifInterface(file.absolutePath)
+            val dateStr = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
+            if (dateStr != null) {
+                val parsed = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.getDefault()).parse(dateStr)
+                if (parsed != null) timestamp = parsed.time
+            }
+            val latLong = exif.latLong
+            if (latLong != null && latLong.size == 2) {
+                lat = latLong.first()
+                lon = latLong.last()
+            }
+        } catch (_: Exception) {
+        }
+
+        val date = Date(timestamp)
+        val year = SimpleDateFormat("yyyy", Locale.getDefault()).format(date)
+        val yearMonth = SimpleDateFormat("yyyy-MM", Locale.getDefault()).format(date)
+        return PhotoMeta(file, timestamp, year, yearMonth, lat, lon)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun resolveCityName(geocoder: Geocoder, lat: Double, lon: Double, cache: MutableMap<String, String>): String {
+        val key = String.format(Locale.US, "%.1f_%.1f", lat, lon)
+        cache[key]?.let { return it }
+
+        return try {
+            val addresses = geocoder.getFromLocation(lat, lon, 1)
+            val rawName = addresses?.firstOrNull()?.locality
+                ?: addresses?.firstOrNull()?.subAdminArea
+                ?: addresses?.firstOrNull()?.adminArea
+                ?: ""
+            val cleanName = rawName.replace(Regex("[^a-zA-Zа-яА-Я0-9_-]"), "")
+            cache[key] = cleanName
+            cleanName
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun decodeSampledBitmap(file: File, reqWidth: Int, reqHeight: Int): Bitmap? {
+        return try {
+            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, options)
+            var inSampleSize = 1
+            if (options.outHeight > reqHeight || options.outWidth > reqWidth) {
+                val halfHeight = options.outHeight / 2
+                val halfWidth = options.outWidth / 2
+                while (halfHeight / inSampleSize >= reqHeight && halfWidth / inSampleSize >= reqWidth) {
+                    inSampleSize *= 2
+                }
+            }
+            options.inJustDecodeBounds = false
+            options.inSampleSize = inSampleSize
+            BitmapFactory.decodeFile(file.absolutePath, options)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun calculateDHash(bitmap: Bitmap): Long {
+        val scaled = Bitmap.createScaledBitmap(bitmap, 9, 8, true)
+        var hash = 0L
+        for (y in 0 until 8) {
+            for (x in 0 until 8) {
+                val leftPixel = scaled.getPixel(x, y)
+                val rightPixel = scaled.getPixel(x + 1, y)
+                val leftGray = (Color.red(leftPixel) + Color.green(leftPixel) + Color.blue(leftPixel)) / 3
+                val rightGray = (Color.red(rightPixel) + Color.green(rightPixel) + Color.blue(rightPixel)) / 3
+                if (leftGray < rightGray) {
+                    hash = hash or (1L shl (y * 8 + x))
+                }
+            }
+        }
+        return hash
+    }
+
+    private fun hammingDistance(hash1: Long, hash2: Long): Int {
+        return java.lang.Long.bitCount(hash1 xor hash2)
+    }
+
+    private suspend fun detectFaces(detector: FaceDetector, image: InputImage): Boolean =
+        suspendCancellableCoroutine { cont ->
+            detector.process(image)
+                .addOnSuccessListener { faces -> cont.resume(faces.isNotEmpty()) }
+                .addOnFailureListener { cont.resume(false) }
+        }
+
+    private suspend fun recognizeTextLength(recognizer: TextRecognizer, image: InputImage): Int =
+        suspendCancellableCoroutine { cont ->
+            recognizer.process(image)
+                .addOnSuccessListener { visionText -> cont.resume(visionText.text.length) }
+                .addOnFailureListener { cont.resume(0) }
+        }
+
+    private suspend fun labelImage(labeler: ImageLabeler, image: InputImage): List<String> =
+        suspendCancellableCoroutine { cont ->
+            labeler.process(image)
+                .addOnSuccessListener { labels -> cont.resume(labels.map { it.text }) }
+                .addOnFailureListener { cont.resume(emptyList()) }
+        }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        scope.cancel()
+    }
+}
