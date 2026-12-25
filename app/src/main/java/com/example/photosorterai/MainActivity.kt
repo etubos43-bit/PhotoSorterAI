@@ -110,10 +110,14 @@ class MainActivity : AppCompatActivity() {
             progress = 0
         }
 
-        tvStatus = TextView(this).apply {
-            text = "Готов к работе.\nДубликаты будут сложены в папку «Дубликаты» без удаления."
+                tvStatus = TextView(this).apply {
+            text = "Как пользоваться:\n" +
+                   "1. Нажмите «Выбрать папку с фото» и зайдите внутрь конкретной папки (например, DCIM/Camera или Download).\n" +
+                   "2. Программа проверяет только выбранную папку, не заглядывая в подпапки.\n" +
+                   "3. Дубликаты не удаляются, а складываются в папку «Дубликаты»."
             textSize = 14f
         }
+
 
         layout.addView(title)
         layout.addView(tvSelectedFolder)
