@@ -245,7 +245,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun getPhotoYearMonth(file: File): String {
+        private fun getPhotoYearMonth(file: File): String {
         return try {
             val exif = ExifInterface(file.absolutePath)
             val dateStr = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
@@ -255,3 +255,74 @@ class MainActivity : AppCompatActivity() {
                 SimpleDateFormat("yyyy-MM", Locale.getDefault()).format(Date(file.lastModified()))
             }
         } catch (e: Exception) {
+            SimpleDateFormat("yyyy-MM", Locale.getDefault()).format(Date(file.lastModified()))
+        }
+    }
+
+    private fun decodeSampledBitmap(file: File, reqWidth: Int, reqHeight: Int): Bitmap? {
+        return try {
+            val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, options)
+            var inSampleSize = 1
+            if (options.outHeight > reqHeight || options.outWidth > reqWidth) {
+                val halfHeight = options.outHeight / 2
+                val halfWidth = options.outWidth / 2
+                while (halfHeight / inSampleSize >= reqHeight && halfWidth / inSampleSize >= reqWidth) {
+                    inSampleSize *= 2
+                }
+            }
+            options.inJustDecodeBounds = false
+            options.inSampleSize = inSampleSize
+            BitmapFactory.decodeFile(file.absolutePath, options)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    private fun calculateDHash(bitmap: Bitmap): Long {
+        val scaled = Bitmap.createScaledBitmap(bitmap, 9, 8, true)
+        var hash = 0L
+        for (y in 0 until 8) {
+            for (x in 0 until 8) {
+                val leftPixel = scaled.getPixel(x, y)
+                val rightPixel = scaled.getPixel(x + 1, y)
+                val leftGray = (Color.red(leftPixel) + Color.green(leftPixel) + Color.blue(leftPixel)) / 3
+                val rightGray = (Color.red(rightPixel) + Color.green(rightPixel) + Color.blue(rightPixel)) / 3
+                if (leftGray < rightGray) {
+                    hash = hash or (1L shl (y * 8 + x))
+                }
+            }
+        }
+        return hash
+    }
+
+    private fun hammingDistance(hash1: Long, hash2: Long): Int {
+        return java.lang.Long.bitCount(hash1 xor hash2)
+    }
+
+    private suspend fun detectFaces(detector: FaceDetector, image: InputImage): Boolean =
+        suspendCancellableCoroutine { cont ->
+            detector.process(image)
+                .addOnSuccessListener { faces -> cont.resume(faces.isNotEmpty()) }
+                .addOnFailureListener { cont.resume(false) }
+        }
+
+    private suspend fun recognizeTextLength(recognizer: TextRecognizer, image: InputImage): Int =
+        suspendCancellableCoroutine { cont ->
+            recognizer.process(image)
+                .addOnSuccessListener { visionText -> cont.resume(visionText.text.length) }
+                .addOnFailureListener { cont.resume(0) }
+        }
+
+    private suspend fun labelImage(labeler: ImageLabeler, image: InputImage): List<String> =
+        suspendCancellableCoroutine { cont ->
+            labeler.process(image)
+                .addOnSuccessListener { labels -> cont.resume(labels.map { it.text }) }
+                .addOnFailureListener { cont.resume(emptyList()) }
+        }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        scope.cancel()
+    }
+}
