@@ -74,7 +74,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val title = TextView(this).apply {
-            text = "ИИ Сортировщик: Годы и Поездки"
+            text = "ИИ Сортировщик v2.0"
             textSize = 20f
             setPadding(0, 0, 0, 20)
         }
@@ -97,7 +97,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnStart = Button(this).apply {
-            text = "2. Разложить по годам и поездкам"
+            text = "2. Разложить по годам и темам"
             setOnClickListener {
                 if (checkStoragePermission()) {
                     startSmartSorting()
@@ -108,7 +108,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnUndo = Button(this).apply {
-            text = "Вернуть всё назад (Отмена)"
+            text = "Вернуть разложенное назад (Отмена)"
             setOnClickListener {
                 if (checkStoragePermission()) {
                     undoSorting()
@@ -128,10 +128,11 @@ class MainActivity : AppCompatActivity() {
         }
 
         tvStatus = TextView(this).apply {
-            text = "Как работает:\n" +
-                   "• Раскладывает фото по Годам (2026, 2025...), а внутри определяет Поездки (по GPS и датам), Документы, Скриншоты и Повседневные.\n" +
-                   "• Похожие кадры и дубли складывает отдельно в папку «Дубликаты» без удаления.\n" +
-                   "• Кнопка «Вернуть всё назад» соберёт фото из подпапок обратно в корень выбранной папки."
+            text = "Как работает v2.0:\n" +
+                   "• Игнорирует удалённые фото из корзины (.trashed).\n" +
+                   "• Делит документы по смыслу: Мед_документы, Чеки_и_Квитки, Графики_и_Расписания, Документы_Прочее.\n" +
+                   "• Определяет поездки по GPS, людей, природу и машины.\n" +
+                   "• Не трогает ваши личные папки при нажатии «Отмена»."
             textSize = 13f
             movementMethod = ScrollingMovementMethod()
         }
@@ -172,12 +173,15 @@ class MainActivity : AppCompatActivity() {
     private fun undoSorting() {
         btnStart.isEnabled = false
         btnUndo.isEnabled = false
-        tvStatus.text = "Собираю все фото обратно в ${targetFolder.name}..."
+        tvStatus.text = "Собираю фото из папок программы обратно в ${targetFolder.name}..."
 
         scope.launch {
             val restoredCount = withContext(Dispatchers.IO) {
                 var count = 0
-                val subDirs = targetFolder.listFiles()?.filter { it.isDirectory } ?: emptyList()
+                val subDirs = targetFolder.listFiles()?.filter {
+                    it.isDirectory && (it.name == "Дубликаты" || it.name.matches(Regex("^20\\d{2}$")))
+                } ?: emptyList()
+
                 for (dir in subDirs) {
                     dir.walkBottomUp().forEach { item ->
                         if (item.isFile && item.extension.lowercase() in listOf("jpg", "jpeg", "png", "webp")) {
@@ -193,12 +197,11 @@ class MainActivity : AppCompatActivity() {
                 }
                 count
             }
-            tvStatus.text = "Готово! Возвращено файлов обратно: $restoredCount.\nТеперь можно заново запустить сортировку."
+            tvStatus.text = "Готово! Возвращено файлов обратно: $restoredCount.\nВаши личные папки не затронуты."
             btnStart.isEnabled = true
             btnUndo.isEnabled = true
         }
     }
-
     private fun startSmartSorting() {
         btnStart.isEnabled = false
         btnUndo.isEnabled = false
@@ -206,12 +209,15 @@ class MainActivity : AppCompatActivity() {
         scope.launch {
             val files = withContext(Dispatchers.IO) {
                 targetFolder.listFiles()?.filter {
-                    it.isFile && it.extension.lowercase() in listOf("jpg", "jpeg", "png", "webp")
+                    it.isFile &&
+                    !it.name.startsWith(".") &&
+                    !it.name.startsWith(".trashed") &&
+                    it.extension.lowercase() in listOf("jpg", "jpeg", "png", "webp")
                 }?.sortedBy { it.lastModified() } ?: emptyList()
             }
 
             if (files.isEmpty()) {
-                tvStatus.text = "В выбранной папке нет новых изображений.\n(Если фото уже разложены по подпапкам, нажмите «Вернуть всё назад»)."
+                tvStatus.text = "В выбранной папке нет новых изображений.\n(Если фото уже разложены по годам, нажмите «Вернуть разложенное назад»)."
                 btnStart.isEnabled = true
                 btnUndo.isEnabled = true
                 return@launch
@@ -247,8 +253,8 @@ class MainActivity : AppCompatActivity() {
             for ((index, meta) in metas.withIndex()) {
                 tvStatus.text = "Разбираю ${index + 1} из ${metas.size}: ${meta.file.name}"
 
-                                val subPath = withContext(Dispatchers.Default) {
-                    val bitmap = decodeSampledBitmap(meta.file, 512, 512) ?: return@withContext "${meta.year}/Разное"
+                val subPath = withContext(Dispatchers.Default) {
+                    val bitmap = decodeSampledBitmap(meta.file, 640, 640) ?: return@withContext "${meta.year}/Разное"
 
                     val hash = calculateDHash(bitmap)
                     val isDuplicate = seenHashes.any { hammingDistance(it, hash) <= 5 }
@@ -271,11 +277,13 @@ class MainActivity : AppCompatActivity() {
                             return@withContext "${meta.year}/$tripFolder"
                         }
                     }
+
                     val inputImage = InputImage.fromBitmap(bitmap, 0)
 
-                    val textLength = recognizeTextLength(textRecognizer, inputImage)
-                    if (textLength > 50) {
-                        return@withContext "${meta.year}/Документы_и_Чеки"
+                    val recognizedText = recognizeFullText(textRecognizer, inputImage)
+                    if (recognizedText.length > 35) {
+                        val docCategory = classifyDocumentByText(recognizedText)
+                        return@withContext "${meta.year}/$docCategory"
                     }
 
                     val hasFaces = detectFaces(faceDetector, inputImage)
@@ -321,6 +329,42 @@ class MainActivity : AppCompatActivity() {
             btnUndo.isEnabled = true
         }
     }
+
+    private fun classifyDocumentByText(rawText: String): String {
+        val t = rawText.lowercase()
+
+        val medKeywords = listOf(
+            "анализ", "лаборатор", "гемоглобин", "лейкоцит", "эритроцит", "холестерин",
+            "глюкоза", "врач", "диагноз", "рецепт", "поликлиник", "больниц", "пациент",
+            "инвитро", "invitro", "гемотест", "хеликс", "ситилаб", "узи", "мрт", "кт",
+            "заключение", "осмотр", "терапевт", "назначен", "таблетк", "капсул", "мг/л", "ммоль"
+        )
+        if (medKeywords.any { t.contains(it) }) {
+            return "Мед_документы"
+        }
+
+        val receiptKeywords = listOf(
+            "чек", "итого", "сумма", "кассов", "ккт", "фн ", "фд ", "фп ", "инн ", "ндс",
+            "оплат", "квитанц", "перевод", "сбербанк", "сбер", "тинькофф", "втб", "альфа",
+            "сбп", "руб", "коп", "наличн", "безналичн", "жкх", "электроэнерг", "водоснабж",
+            "газоснабж", "лицевой счет", "лицевой счёт", "заказ", "товар", "цена"
+        )
+        if (receiptKeywords.any { t.contains(it) }) {
+            return "Чеки_и_Квитки"
+        }
+
+        val scheduleKeywords = listOf(
+            "график", "смен", "расписан", "табель", "понедельник", "вторник", "среда",
+            "четверг", "пятница", "суббота", "воскресенье", "выходн", "отпуск", "дежурств",
+            "рабоч", "часы", "бригад"
+        )
+        if (scheduleKeywords.any { t.contains(it) }) {
+            return "Графики_и_Расписания"
+        }
+
+        return "Документы_Прочее"
+    }
+
     private fun extractPhotoMeta(file: File): PhotoMeta {
         var timestamp = file.lastModified()
         var lat: Double? = null
@@ -414,11 +458,11 @@ class MainActivity : AppCompatActivity() {
                 .addOnFailureListener { cont.resume(false) }
         }
 
-    private suspend fun recognizeTextLength(recognizer: TextRecognizer, image: InputImage): Int =
+    private suspend fun recognizeFullText(recognizer: TextRecognizer, image: InputImage): String =
         suspendCancellableCoroutine { cont ->
             recognizer.process(image)
-                .addOnSuccessListener { visionText -> cont.resume(visionText.text.length) }
-                .addOnFailureListener { cont.resume(0) }
+                .addOnSuccessListener { visionText -> cont.resume(visionText.text) }
+                .addOnFailureListener { cont.resume("") }
         }
 
     private suspend fun labelImage(labeler: ImageLabeler, image: InputImage): List<String> =
